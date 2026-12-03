@@ -9,10 +9,11 @@ st.set_page_config(
     layout="wide",
 )
 
-st.title("🤖 Bot Escáner Independiente: Cruces MA (7, 25, 99) y MACD")
+st.title("🤖 Bot Escáner Independiente: Cruces MA 7 (vs MA 25 / MA 99) y MACD")
 st.markdown(
     "Busca en **OKX** (**Futuros SWAP**, **Spot** o **Ambos**) en **15m, 1h, 4h y 1D** "
-    "criptomonedas con señales en **MA 7 / MA 25 / MA 99** y/o **cruce MACD (12, 26, 9)**."
+    "cuándo **MA 7** cruza (o está a punto de cruzar) a **MA 25** y **MA 99** "
+    "**tanto para subir como para bajar**, además de cruces **MACD (12, 26, 9)**."
 )
 
 TIMEFRAME_MAP = {
@@ -39,8 +40,6 @@ def obtener_pares_okx(
             continue
           inst_id = item.get("instId", "")
           q_ccy = item.get("quoteCcy", "")
-          # En SWAP de OKX, los perpetuos cotizados en USDT/USDC suelen tener quoteCcy == "USD"
-          # y terminan en -USDT-SWAP o -USDC-SWAP; en SPOT quoteCcy coincide con USDT/USDC.
           es_valido = (
               q_ccy == quote_ccy
               or (inst_type in ("SWAP", "FUTURES") and f"-{quote_ccy}-" in inst_id)
@@ -107,12 +106,105 @@ def clasificar_mercado(inst_id: str) -> str:
   return "Spot"
 
 
+def evaluar_cruce_direccional(
+    fast_c: float,
+    slow_c: float,
+    fast_p: float,
+    slow_p: float,
+    umbral_pct: float,
+    incluir_cruce: bool,
+    incluir_pre_cruce: bool,
+    filtro_direccion: str,
+) -> dict | None:
+  """Evalúa si fast (MA 7) cruza o está por cruzar a slow (MA 25 o MA 99) hacia arriba o abajo."""
+  cruzo_subir = incluir_cruce and (fast_p <= slow_p) and (fast_c > slow_c)
+  cruzo_bajar = incluir_cruce and (fast_p >= slow_p) and (fast_c < slow_c)
+
+  diff_pct = abs(fast_c - slow_c) / slow_c * 100
+  diff_prev_pct = abs(fast_p - slow_p) / slow_p * 100
+  convergiendo = diff_pct < diff_prev_pct
+
+  pre_subir = (
+      incluir_pre_cruce
+      and not (fast_p <= slow_p and fast_c > slow_c)
+      and (fast_c < slow_c)
+      and convergiendo
+      and (diff_pct <= umbral_pct)
+  )
+  pre_bajar = (
+      incluir_pre_cruce
+      and not (fast_p >= slow_p and fast_c < slow_c)
+      and (fast_c > slow_c)
+      and convergiendo
+      and (diff_pct <= umbral_pct)
+  )
+
+  if filtro_direccion == "Solo Subir (Alcista)":
+    if cruzo_subir:
+      return {
+          "sentido": "SUBIR (Alcista)",
+          "estado": "🟢 Cruce al alza (Subir)",
+          "gap_pct": diff_pct,
+      }
+    if pre_subir:
+      return {
+          "sentido": "SUBIR (Alcista)",
+          "estado": "⏳ A punto de cruzar al alza (Subir)",
+          "gap_pct": diff_pct,
+      }
+    return None
+
+  if filtro_direccion == "Solo Bajar (Bajista)":
+    if cruzo_bajar:
+      return {
+          "sentido": "BAJAR (Bajista)",
+          "estado": "🔴 Cruce a la baja (Bajar)",
+          "gap_pct": diff_pct,
+      }
+    if pre_bajar:
+      return {
+          "sentido": "BAJAR (Bajista)",
+          "estado": "⏳ A punto de cruzar a la baja (Bajar)",
+          "gap_pct": diff_pct,
+      }
+    return None
+
+  # "Subir y Bajar (Ambas)"
+  if cruzo_subir:
+    return {
+        "sentido": "SUBIR (Alcista)",
+        "estado": "🟢 Cruce al alza (Subir)",
+        "gap_pct": diff_pct,
+    }
+  if cruzo_bajar:
+    return {
+        "sentido": "BAJAR (Bajista)",
+        "estado": "🔴 Cruce a la baja (Bajar)",
+        "gap_pct": diff_pct,
+    }
+  if pre_subir:
+    return {
+        "sentido": "SUBIR (Alcista)",
+        "estado": "⏳ A punto de cruzar al alza (Subir)",
+        "gap_pct": diff_pct,
+    }
+  if pre_bajar:
+    return {
+        "sentido": "BAJAR (Bajista)",
+        "estado": "⏳ A punto de cruzar a la baja (Bajar)",
+        "gap_pct": diff_pct,
+    }
+  return None
+
+
 def analizar_par_temporalidad(
     inst_id: str,
     tf_label: str,
     umbral_ma_pct: float,
-    pares_ma: tuple[str, ...],
-    buscar_ma: bool,
+    medias_objetivo: tuple[str, ...],
+    filtro_direccion: str,
+    incluir_cruce_ma: bool,
+    incluir_pre_ma: bool,
     buscar_macd: bool,
     incluir_pre_macd: bool,
     umbral_macd_pct: float,
@@ -135,7 +227,8 @@ def analizar_par_temporalidad(
   mercado = clasificar_mercado(inst_id)
   hallazgos = []
 
-  if buscar_ma and pares_ma:
+  # 1) Cruces de MA 7 contra MA 25 y/o MA 99 (para subir y/o bajar)
+  if medias_objetivo and (incluir_cruce_ma or incluir_pre_ma):
     ma7 = close.rolling(window=7).mean()
     ma25 = close.rolling(window=25).mean()
     ma99 = close.rolling(window=99).mean()
@@ -152,55 +245,59 @@ def analizar_par_temporalidad(
     )
 
     if not any(pd.isna(x) for x in [m7_c, m25_c, m99_c, m7_p, m25_p, m99_p]):
-      combos = [
-          ("MA 7 / MA 25", m7_c, m25_c, m7_p, m25_p),
-          ("MA 25 / MA 99", m25_c, m99_c, m25_p, m99_p),
-          ("MA 7 / MA 99", m7_c, m99_c, m7_p, m99_p),
-      ]
-      for nombre_cruce, fc, sc, fp, sp in combos:
-        if nombre_cruce not in pares_ma:
+      checks_ma = []
+      if "MA 25" in medias_objetivo:
+        checks_ma.append(("MA 7 cruza MA 25", m7_c, m25_c, m7_p, m25_p))
+      if "MA 99" in medias_objetivo:
+        checks_ma.append(("MA 7 cruza MA 99", m7_c, m99_c, m7_p, m99_p))
+
+      matches_por_direccion = {"SUBIR (Alcista)": [], "BAJAR (Bajista)": []}
+
+      for etiqueta, fc, sc, fp, sp in checks_ma:
+        ev = evaluar_cruce_direccional(
+            fc,
+            sc,
+            fp,
+            sp,
+            umbral_pct=umbral_ma_pct,
+            incluir_cruce=incluir_cruce_ma,
+            incluir_pre_cruce=incluir_pre_ma,
+            filtro_direccion=filtro_direccion,
+        )
+        if ev:
+          matches_por_direccion[ev["sentido"]].append((etiqueta, ev))
+
+      # Si MA 7 cruza tanto MA 25 como MA 99 en la misma dirección, también lo destacamos
+      for sentido, lista_ev in matches_por_direccion.items():
+        if not lista_ev:
           continue
-        diff_pct = abs(fc - sc) / sc * 100
-        diff_prev_pct = abs(fp - sp) / sp * 100
-        ya_cruzo = (fp - sp) * (fc - sc) <= 0
-        cerca = diff_pct <= umbral_ma_pct
+        if len(lista_ev) == 2:
+          nombre_ind = "MA 7 cruza MA 25 y MA 99"
+          estado_txt = (
+              f"{lista_ev[0][1]['estado']} + {lista_ev[1][1]['estado']}"
+          )
+          gap_min = min(x[1]["gap_pct"] for x in lista_ev)
+        else:
+          nombre_ind, ev_unico = lista_ev[0]
+          estado_txt = ev_unico["estado"]
+          gap_min = ev_unico["gap_pct"]
 
-        if ya_cruzo or cerca:
-          if ya_cruzo:
-            estado = "🔥 Cruce MA"
-            direccion = (
-                "ALCISTA (cruce al alza)"
-                if fc > sc
-                else "BAJISTA (cruce a la baja)"
-            )
-          else:
-            convergiendo = diff_pct < diff_prev_pct
-            estado = (
-                "⏳ A punto de cruzar MA"
-                if convergiendo
-                else "👀 Próximo a umbral MA"
-            )
-            direccion = (
-                "Probable ALCISTA (MA corta sube)"
-                if fc < sc
-                else "Probable BAJISTA (MA corta baja)"
-            )
+        hallazgos.append({
+            "Mercado": mercado,
+            "Par": inst_id,
+            "TF": tf_label,
+            "Indicador": nombre_ind,
+            "Señal": estado_txt,
+            "Sentido": sentido,
+            "Distancia (%)": round(gap_min, 3),
+            "Precio": precio,
+            "Detalle": (
+                f"MA7={m7_c:.6g} | MA25={m25_c:.6g} | MA99={m99_c:.6g}"
+            ),
+            "Vol. 24 velas": round(vol_24h_aprox, 0),
+        })
 
-          hallazgos.append({
-              "Mercado": mercado,
-              "Par": inst_id,
-              "TF": tf_label,
-              "Indicador": nombre_cruce,
-              "Señal": estado,
-              "Dirección": direccion,
-              "Distancia (%)": round(diff_pct, 3),
-              "Precio": precio,
-              "Detalle": (
-                  f"MA7={m7_c:.6g} | MA25={m25_c:.6g} | MA99={m99_c:.6g}"
-              ),
-              "Vol. 24 velas": round(vol_24h_aprox, 0),
-          })
-
+  # 2) Cruce MACD (12, 26, 9)
   if buscar_macd:
     macd_s, sig_s, hist_s = calcular_macd(close)
     mc, mp = float(macd_s.iloc[-1]), float(macd_s.iloc[-2])
@@ -213,56 +310,59 @@ def analizar_par_temporalidad(
       dist_macd_pct = abs(mc - sc_val) / precio * 100
       dist_prev_pct = abs(mp - sp_val) / precio * 100
 
-      if cruzo_alcista:
+      if cruzo_alcista and filtro_direccion != "Solo Bajar (Bajista)":
         hallazgos.append({
             "Mercado": mercado,
             "Par": inst_id,
             "TF": tf_label,
             "Indicador": "MACD (12,26,9)",
-            "Señal": "⚡ Cruce MACD Alcista",
-            "Dirección": "ALCISTA (MACD cruza sobre Señal)",
+            "Señal": "⚡ Cruce MACD Alcista (Subir)",
+            "Sentido": "SUBIR (Alcista)",
             "Distancia (%)": round(dist_macd_pct, 4),
             "Precio": precio,
             "Detalle": f"MACD={mc:.6g} | Signal={sc_val:.6g} | Hist={hc:+.6g}",
             "Vol. 24 velas": round(vol_24h_aprox, 0),
         })
-      elif cruzo_bajista:
+      elif cruzo_bajista and filtro_direccion != "Solo Subir (Alcista)":
         hallazgos.append({
             "Mercado": mercado,
             "Par": inst_id,
             "TF": tf_label,
             "Indicador": "MACD (12,26,9)",
-            "Señal": "🔻 Cruce MACD Bajista",
-            "Dirección": "BAJISTA (MACD cruza bajo Señal)",
+            "Señal": "🔻 Cruce MACD Bajista (Bajar)",
+            "Sentido": "BAJAR (Bajista)",
             "Distancia (%)": round(dist_macd_pct, 4),
             "Precio": precio,
             "Detalle": f"MACD={mc:.6g} | Signal={sc_val:.6g} | Hist={hc:+.6g}",
             "Vol. 24 velas": round(vol_24h_aprox, 0),
         })
-      elif incluir_pre_macd and dist_macd_pct <= umbral_macd_pct:
-        convergiendo = dist_macd_pct < dist_prev_pct
-        estado_macd = (
-            "⏳ A punto de cruzar MACD"
-            if convergiendo
-            else "👀 Cerca de cruce MACD"
-        )
-        dir_macd = (
-            "Probable ALCISTA (MACD sube hacia Señal)"
-            if mc < sc_val
-            else "Probable BAJISTA (MACD baja hacia Señal)"
-        )
-        hallazgos.append({
-            "Mercado": mercado,
-            "Par": inst_id,
-            "TF": tf_label,
-            "Indicador": "MACD (12,26,9)",
-            "Señal": estado_macd,
-            "Dirección": dir_macd,
-            "Distancia (%)": round(dist_macd_pct, 4),
-            "Precio": precio,
-            "Detalle": f"MACD={mc:.6g} | Signal={sc_val:.6g} | Hist={hc:+.6g}",
-            "Vol. 24 velas": round(vol_24h_aprox, 0),
-        })
+      elif incluir_pre_macd and dist_macd_pct <= umbral_macd_pct and dist_macd_pct < dist_prev_pct:
+        if mc < sc_val and filtro_direccion != "Solo Bajar (Bajista)":
+          hallazgos.append({
+              "Mercado": mercado,
+              "Par": inst_id,
+              "TF": tf_label,
+              "Indicador": "MACD (12,26,9)",
+              "Señal": "⏳ A punto de cruzar MACD (Subir)",
+              "Sentido": "SUBIR (Alcista)",
+              "Distancia (%)": round(dist_macd_pct, 4),
+              "Precio": precio,
+              "Detalle": f"MACD={mc:.6g} | Signal={sc_val:.6g} | Hist={hc:+.6g}",
+              "Vol. 24 velas": round(vol_24h_aprox, 0),
+          })
+        elif mc > sc_val and filtro_direccion != "Solo Subir (Alcista)":
+          hallazgos.append({
+              "Mercado": mercado,
+              "Par": inst_id,
+              "TF": tf_label,
+              "Indicador": "MACD (12,26,9)",
+              "Señal": "⏳ A punto de cruzar MACD (Bajar)",
+              "Sentido": "BAJAR (Bajista)",
+              "Distancia (%)": round(dist_macd_pct, 4),
+              "Precio": precio,
+              "Detalle": f"MACD={mc:.6g} | Signal={sc_val:.6g} | Hist={hc:+.6g}",
+              "Vol. 24 velas": round(vol_24h_aprox, 0),
+          })
 
   return hallazgos
 
@@ -272,7 +372,12 @@ st.sidebar.header("Configuración del Bot")
 
 modo_mercado = st.sidebar.selectbox(
     "Mercado OKX",
-    ["Futuros (SWAP)", "Futuros (SWAP + FUTURES)", "Spot", "Ambos (Futuros + Spot)"],
+    [
+        "Futuros (SWAP)",
+        "Futuros (SWAP + FUTURES)",
+        "Spot",
+        "Ambos (Futuros + Spot)",
+    ],
     index=0,
 )
 quote_ccy = st.sidebar.selectbox("Moneda cotizada", ["USDT", "USDC"], index=0)
@@ -292,24 +397,31 @@ timeframes_sel = st.sidebar.multiselect(
     default=["15m", "1h", "4h", "1D"],
 )
 
-st.sidebar.subheader("Indicadores a buscar")
-buscar_ma = st.sidebar.checkbox("Buscar MA 7, MA 25 y MA 99", value=True)
-pares_ma_sel = st.sidebar.multiselect(
-    "Pares de medias móviles",
-    ["MA 7 / MA 25", "MA 25 / MA 99", "MA 7 / MA 99"],
-    default=["MA 7 / MA 25", "MA 25 / MA 99"],
-    disabled=not buscar_ma,
-)
-umbral_ma_pct = st.sidebar.slider(
-    "Umbral cercanía MA (%)",
-    min_value=0.10,
-    max_value=3.00,
-    value=0.75,
-    step=0.05,
-    disabled=not buscar_ma,
+filtro_direccion = st.sidebar.radio(
+    "Dirección del cruce",
+    ["Subir y Bajar (Ambas)", "Solo Subir (Alcista)", "Solo Bajar (Bajista)"],
+    index=0,
 )
 
-buscar_macd = st.sidebar.checkbox("Buscar cruce MACD (12, 26, 9)", value=True)
+st.sidebar.subheader("Filtro MA 7 vs MA 25 / MA 99")
+medias_objetivo = st.sidebar.multiselect(
+    "¿A qué media(s) cruza MA 7?",
+    ["MA 25", "MA 99"],
+    default=["MA 25", "MA 99"],
+)
+incluir_cruce_ma = st.sidebar.checkbox("Incluir cruce MA 7 ya ocurrido", value=True)
+incluir_pre_ma = st.sidebar.checkbox("Incluir MA 7 a punto de cruzar", value=True)
+umbral_ma_pct = st.sidebar.slider(
+    "Umbral cercanía MA 7 (%)",
+    min_value=0.05,
+    max_value=3.00,
+    value=0.60,
+    step=0.05,
+    disabled=not incluir_pre_ma,
+)
+
+st.sidebar.subheader("Filtro MACD (12, 26, 9)")
+buscar_macd = st.sidebar.checkbox("Buscar cruce MACD", value=True)
 incluir_pre_macd = st.sidebar.checkbox(
     "Incluir MACD a punto de cruzar",
     value=True,
@@ -332,7 +444,9 @@ max_pares = st.sidebar.slider(
     value=150,
     step=25,
 )
-hilos = st.sidebar.slider("Hilos paralelos", min_value=4, max_value=20, value=10, step=2)
+hilos = st.sidebar.slider(
+    "Hilos paralelos", min_value=4, max_value=20, value=10, step=2
+)
 
 todos_pares = obtener_pares_okx(mercados_api, quote_ccy)
 pares_objetivo = todos_pares if max_pares == 0 else todos_pares[:max_pares]
@@ -342,11 +456,12 @@ st.sidebar.caption(
 )
 
 # --- Ejecución ---
-if st.button("🚀 Ejecutar Bot de Cruces (MA + MACD)"):
+if st.button("🚀 Ejecutar Bot de Cruces (MA 7 + MACD)"):
+  ma_activa = bool(medias_objetivo) and (incluir_cruce_ma or incluir_pre_ma)
   if not timeframes_sel:
     st.warning("Selecciona al menos una temporalidad.")
-  elif not buscar_ma and not buscar_macd:
-    st.warning("Activa al menos MA (7/25/99) o MACD.")
+  elif not ma_activa and not buscar_macd:
+    st.warning("Activa al menos el filtro de MA 7 o el de MACD.")
   elif not pares_objetivo:
     st.error("No se pudieron obtener pares desde OKX.")
   else:
@@ -365,8 +480,10 @@ if st.button("🚀 Ejecutar Bot de Cruces (MA + MACD)"):
               par,
               tf,
               umbral_ma_pct,
-              tuple(pares_ma_sel),
-              buscar_ma,
+              tuple(medias_objetivo),
+              filtro_direccion,
+              incluir_cruce_ma,
+              incluir_pre_ma,
               buscar_macd,
               incluir_pre_macd,
               umbral_macd_pct,
@@ -394,8 +511,9 @@ if st.button("🚀 Ejecutar Bot de Cruces (MA + MACD)"):
 
     if not resultados:
       st.info(
-          "No se detectaron cruces ni cercanías con los umbrales actuales. "
-          "Intenta ampliar los umbrales (%) en la barra lateral."
+          "No se encontraron señales que cumplan el filtro de cruce/dirección "
+          "y umbrales actuales. Prueba ampliar los umbrales (%) o cambiar a "
+          "'Subir y Bajar (Ambas)'."
       )
     else:
       df_res = pd.DataFrame(resultados).sort_values(
@@ -418,16 +536,16 @@ if st.button("🚀 Ejecutar Bot de Cruces (MA + MACD)"):
             default=timeframes_sel,
         )
       with col_f3:
-        tipos_disp = sorted(df_res["Indicador"].unique().tolist())
-        ind_filtro = st.multiselect(
-            "Filtrar por indicador",
-            options=tipos_disp,
-            default=tipos_disp,
+        sentidos_disp = sorted(df_res["Sentido"].unique().tolist())
+        sent_filtro = st.multiselect(
+            "Filtrar por sentido (Subir / Bajar)",
+            options=sentidos_disp,
+            default=sentidos_disp,
         )
 
       df_filtrado = df_res[
           df_res["Mercado"].isin(merc_filtro)
           & df_res["TF"].isin(tf_filtro)
-          & df_res["Indicador"].isin(ind_filtro)
+          & df_res["Sentido"].isin(sent_filtro)
       ]
       st.dataframe(df_filtrado, use_container_width=True, hide_index=True)
